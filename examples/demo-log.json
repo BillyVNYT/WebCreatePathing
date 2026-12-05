@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "sessionId": "demo-session-001",
+  "pathId": "demo-line",
+  "pathFingerprint": "demo-only",
+  "source": "demo",
+  "outcome": "demo",
+  "controllerMode": "SHADOW",
+  "frame": "field",
+  "startPose": { "x": -1200, "y": -900, "heading": 0 },
+  "units": { "distance": "mm", "angle": "rad", "time": "s" },
+  "samples": [
+    { "t": 0, "x": -1200, "y": -900, "heading": 0, "motorPowers": [0, 0, 0, 0], "voltage": 12 },
+    { "t": 0.02, "x": -1199, "y": -900, "heading": 0, "motorPowers": [0.1, 0.1, 0.1, 0.1], "voltage": 12 },
+    { "t": 0.04, "x": -1197, "y": -900, "heading": 0, "motorPowers": [0.1, 0.1, 0.1, 0.1], "voltage": 12 }
+  ],
+  "metadata": { "description": "Synthetic example only. Not collected from a robot." }
+}

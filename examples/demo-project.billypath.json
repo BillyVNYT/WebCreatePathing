@@ -1,0 +1,43 @@
+{
+  "format": "billypath-project",
+  "schemaVersion": 3,
+  "name": "BillyPath demo",
+  "className": "BillyAuto",
+  "field": { "length": 3657.6, "width": 3657.6, "preset": "custom" },
+  "startPose": { "x": -1200, "y": -900, "heading": 0 },
+  "robotProfile": { "lengthMm": 430, "widthMm": 380, "profileId": "billydrive-v2.4-robot-1" },
+  "robot": { "x": -1200, "y": -900, "heading": 0 },
+  "segments": [
+    {
+      "id": "demo-line",
+      "name": "Approach",
+      "type": "linear",
+      "p0": { "x": -1200, "y": -900 },
+      "p1": { "x": -940, "y": -900 },
+      "p2": { "x": -660, "y": -900 },
+      "p3": { "x": -400, "y": -900 },
+      "headingMode": "constant",
+      "headingStart": 0,
+      "headingEnd": 0,
+      "maxVelocity": 250,
+      "maxAcceleration": 450,
+      "corridorMm": 0,
+      "actions": []
+    },
+    {
+      "id": "demo-wait",
+      "name": "Pause",
+      "type": "wait",
+      "p0": { "x": -400, "y": -900 },
+      "p1": { "x": -400, "y": -900 },
+      "p2": { "x": -400, "y": -900 },
+      "p3": { "x": -400, "y": -900 },
+      "durationSeconds": 0.25,
+      "actions": []
+    }
+  ],
+  "obstacles": [],
+  "smartPoints": [],
+  "imageData": null,
+  "planner": { "corridorMm": 0, "allowCornerRounding": false }
+}

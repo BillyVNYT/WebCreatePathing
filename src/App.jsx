@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Bot, Plus, Upload, Download, Play, Pause, Trash2, RotateCcw, MousePointer2, Route, Clock3, Settings2, Grid3X3, Eye, Box, Crosshair, ImagePlus, Copy, Code2, Square, ChevronLeft, ChevronRight, FolderOpen, WandSparkles } from 'lucide-react'
 import Scene3D from './Scene3D.jsx'
+import { generateJava } from './core/javaExporter.js'
+import { migrateProject } from './core/geometry.js'
+import { parseTelemetryFile, compareTrace, addCompletedRun, exportLocalStats, readLocalStats } from './core/telemetry.js'
 
 const FIELD_MM = 3657.6
 const point = (x=0,y=0)=>({x,y})
@@ -10,15 +13,17 @@ const MOVEMENT_TYPES = [
   {value:'linear',label:'Linear',description:'Straight line · hold heading'},
   {value:'pose',label:'Drive + turn',description:'Translate and rotate together'},
   {value:'turn',label:'Turn in place',description:'Rotate without translating'},
+  {value:'wait',label:'Wait',description:'Wait for a fixed duration'},
+  {value:'action',label:'Typed action',description:'Run a safe hook or wait action'},
   {value:'arc',label:'Arc',description:'Curved quadratic arc'},
   {value:'smart',label:'Smart Route',description:'Generated from smart points'}
 ]
 const newSegment = (start, index=0, type='bezier')=>({
   id:uid(),name:`Path ${index+1}`,type,p0:{...start},
   p1:{x:start.x+260,y:start.y},p2:{x:start.x+540,y:start.y+220},
-  p3:{x:start.x+800,y:start.y+260},center:{x:start.x+400,y:start.y+360},
+  p3:{x:start.x+(type==='wait'||type==='action'?0:800),y:start.y+(type==='wait'||type==='action'?0:260)},center:{x:start.x+400,y:start.y+360},
   waypoints:[{...start},{x:start.x+400,y:start.y+180},{x:start.x+800,y:start.y+260}],
-  maxVelocity:250,maxAcceleration:450,maxAngularVelocity:180,maxAngularAcceleration:360,headingMode:'constant',headingStart:0,headingEnd:0,actions:[]
+  maxVelocity:250,maxAcceleration:450,maxAngularVelocity:180,maxAngularAcceleration:360,headingMode:'constant',headingStart:0,headingEnd:0,durationSeconds:1,action:type==='action'?{type:'hook',name:'onPathAction'}:null,actions:[]
 })
 const clamp=(v,a,b)=>Math.max(a,Math.min(b,v))
 const bezier=(s,t)=>{const u=1-t;return{x:u*u*u*s.p0.x+3*u*u*t*s.p1.x+3*u*t*t*s.p2.x+t*t*t*s.p3.x,y:u*u*u*s.p0.y+3*u*u*t*s.p1.y+3*u*t*t*s.p2.y+t*t*t*s.p3.y}}
@@ -31,7 +36,7 @@ const catmull=(pts,t)=>{
   return {x:f(p0.x,p1.x,p2.x,p3.x),y:f(p0.y,p1.y,p2.y,p3.y)}
 }
 const pathPoint=(s,t)=>{
-  if(s.type==='turn')return {...s.p0}
+  if(s.type==='turn'||s.type==='wait'||s.type==='action')return {...s.p0}
   if(s.type==='pose'||s.type==='linear')return{x:s.p0.x+(s.p3.x-s.p0.x)*t,y:s.p0.y+(s.p3.y-s.p0.y)*t}
   if(s.type==='arc')return quadratic(s.p0,s.center||{x:(s.p0.x+s.p3.x)/2,y:(s.p0.y+s.p3.y)/2},s.p3,t)
   if(s.type==='polyline'||(s.type==='smart'&&s.smartCurve===false)){
@@ -49,6 +54,7 @@ const motionTime=(distance,maxVelocity,maxAcceleration)=>{
   return distance<=ramp?2*Math.sqrt(distance/a):2*v/a+(distance-ramp)/v
 }
 const metrics=(s)=>{
+  if(s.type==='wait'||s.type==='action')return {length:0,time:Math.max(0,Number(s.type==='wait'?s.durationSeconds:s.action?.estimatedSeconds)||0),pts:[{...s.p0},{...s.p0}],cumulative:[0,0]}
   if(s.type==='turn'){
     const angle=Math.abs(angularDelta(Number(s.headingStart||0),Number(s.headingEnd||0)))
     return {length:0,time:motionTime(angle,s.maxAngularVelocity||180,s.maxAngularAcceleration||360),pts:[{...s.p0},{...s.p0}],cumulative:[0,0]}
@@ -57,14 +63,21 @@ const metrics=(s)=>{
   for(let i=1;i<pts.length;i++){length+=Math.hypot(pts[i].x-pts[i-1].x,pts[i].y-pts[i-1].y);cumulative.push(length)}
   return {length,time:motionTime(length,s.maxVelocity,s.maxAcceleration),pts,cumulative}
 }
+const samplePose=(samples,time)=>{
+  if(!samples?.length)return {x:0,y:0,heading:0}
+  let lo=0,hi=samples.length-1
+  while(lo<hi){const mid=(lo+hi)>>>1;if(samples[mid].t<time)lo=mid+1;else hi=mid}
+  const b=samples[lo],a=samples[Math.max(0,lo-1)],f=b.t===a.t?0:clamp((time-a.t)/(b.t-a.t),0,1),dh=((b.heading-a.heading+Math.PI*3)%(Math.PI*2))-Math.PI
+  return {x:a.x+(b.x-a.x)*f,y:a.y+(b.y-a.y)*f,heading:(a.heading+dh*f)*180/Math.PI}
+}
 const fmt=(n)=>`${n.toFixed(2)} s`
 // 8-connected A* on a 100 mm grid; obstacles are expanded by a conservative robot clearance.
-function routeAroundZones(start,end,zones,field,clearance=220){
+function routeAroundZones(start,end,zones,field,clearance=300){
   const cell=100, cols=Math.ceil(field.width/cell), rows=Math.ceil(field.length/cell)
   const toCell=p=>({x:clamp(Math.round((p.y+field.width/2)/cell),0,cols),y:clamp(Math.round((field.length/2-p.x)/cell),0,rows)})
   const toWorld=c=>({x:field.length/2-c.y*cell,y:c.x*cell-field.width/2})
   const key=(x,y)=>`${x},${y}`
-  const pointBlocked=p=>Math.abs(p.x)>field.length/2+100||Math.abs(p.y)>field.width/2+100||zones.some(z=>Math.abs(p.x-z.x)<(z.length||z.size||420)/2+clearance&&Math.abs(p.y-z.y)<(z.width||z.size||420)/2+clearance)
+  const pointBlocked=p=>Math.abs(p.x)>field.length/2-clearance||Math.abs(p.y)>field.width/2-clearance||zones.some(z=>Math.abs(p.x-z.x)<(z.length||z.size||420)/2+clearance&&Math.abs(p.y-z.y)<(z.width||z.size||420)/2+clearance)
   const blocked=(x,y)=>pointBlocked(toWorld({x,y}))
   const snapSafe=p=>{if(!pointBlocked(p))return p;let best=null,bestDistance=Infinity;for(let y=0;y<=rows;y++)for(let x=0;x<=cols;x++){const candidate=toWorld({x,y}),distance=Math.hypot(candidate.x-p.x,candidate.y-p.y);if(distance<bestDistance&&!blocked(x,y)){best=candidate;bestDistance=distance}}return best}
   const safeStart=snapSafe(start),safeEnd=snapSafe(end);if(!safeStart||!safeEnd)return null
@@ -114,7 +127,7 @@ function toRobotFrame(p, robot){
   // Inverse of BillyDriveLib's robot-to-field transform (forward, right).
   return {x:dx*c-dy*s,y:dx*s+dy*c}
 }
-function routeIsSafe(points,zones,field,clearance=220){
+function routeIsSafe(points,zones,field,clearance=300){
   if(points.length<2)return true
   const spline={type:'spline',waypoints:points},path=samples(spline,Math.max(100,points.length*40))
   return path.every(p=>Math.abs(p.x)<=field.length/2-clearance&&Math.abs(p.y)<=field.width/2-clearance&&!zones.some(z=>Math.abs(p.x-z.x)<(z.length||z.size||420)/2+clearance&&Math.abs(p.y-z.y)<(z.width||z.size||420)/2+clearance))
@@ -215,16 +228,34 @@ function App(){
   const [selectedSmartPoint,setSelectedSmartPoint]=useState(-1)
   const [image,setImage]=useState(null)
   const [view,setView]=useState('2d')
+  const [camera,setCamera]=useState({x:0,y:0,zoom:1})
   const [playing,setPlaying]=useState(false)
   const [currentTime,setCurrentTime]=useState(0)
   const [showGrid,setShowGrid]=useState(true)
   const [showLabels,setShowLabels]=useState(true)
+  const [showZones,setShowZones]=useState(true)
+  const [showRobot,setShowRobot]=useState(true)
+  const [showTelemetry,setShowTelemetry]=useState(true)
+  const [showVirtualTrace,setShowVirtualTrace]=useState(true)
   const [tool,setTool]=useState('select')
   const [addZone,setAddZone]=useState(false)
   const [addSmartPoint,setAddSmartPoint]=useState(false)
   const [className,setClassName]=useState('BillyAuto')
   const [exportOpen,setExportOpen]=useState(false)
+  const [planResult,setPlanResult]=useState(null)
+  const [replayResult,setReplayResult]=useState(null)
+  const [planStatus,setPlanStatus]=useState('Not simulated')
+  const [telemetryLog,setTelemetryLog]=useState(null)
+  const [traceComparison,setTraceComparison]=useState(null)
+  const [statsRevision,setStatsRevision]=useState(0)
+  const [playbackSpeed,setPlaybackSpeed]=useState(1)
+  const [autosaveReady,setAutosaveReady]=useState(false)
   const projectFileRef=useRef(null)
+  const telemetryFileRef=useRef(null)
+  const plannerWorkerRef=useRef(null)
+  const planRevisionRef=useRef(0)
+  const replayRevisionRef=useRef(0)
+  const historyRef=useRef({past:[],future:[],last:null,skip:false})
   const [toast,setToast]=useState('')
   const [drag,setDrag]=useState(null)
   const [rightOpen,setRightOpen]=useState(true)
@@ -234,13 +265,36 @@ function App(){
   const timerRef=useRef(0)
   const simTimeRef=useRef(0)
   const seg=segments[selected]||null
-  const totalTime=useMemo(()=>segments.reduce((sum,s)=>sum+metrics(s).time,0),[segments])
+  const appSnapshot=()=>JSON.stringify({field,robot,segments,obstacles,smartPoints,className,image})
+  const estimatedTime=useMemo(()=>segments.reduce((sum,s)=>sum+metrics(s).time,0),[segments])
+  const totalTime=Math.max(planResult?.duration||estimatedTime,replayResult?.samples?.at(-1)?.t||0)
   const totalDistance=useMemo(()=>segments.reduce((sum,s)=>sum+metrics(s).length,0),[segments])
-  const simPose=robot?poseAtTime(segments,currentTime,robot):{x:0,y:0,heading:0}
+  const simPose=robot?(replayResult?.samples?.length?samplePose(replayResult.samples,currentTime):planResult?.samples?.length?samplePose(planResult.samples,currentTime):poseAtTime(segments,currentTime,robot)):{x:0,y:0,heading:0}
   const notify=(s)=>{setToast(s);window.clearTimeout(timerRef.current);timerRef.current=window.setTimeout(()=>setToast(''),2300)}
-  const worldToSvg=(p)=>({x:500+(p.y/Math.max(field.width,field.length))*900,y:500-(p.x/Math.max(field.width,field.length))*900})
-  const svgToWorld=(x,y)=>({x:(500-y)*Math.max(field.width,field.length)/900,y:(x-500)*Math.max(field.width,field.length)/900})
-  const scale=900/Math.max(field.length,field.width)
+  useEffect(()=>{const h=historyRef.current,current=appSnapshot();if(h.skip){h.skip=false;h.last=current;return}if(h.last&&h.last!==current){h.past.push(h.last);h.past=h.past.slice(-40);h.future=[]}h.last=current},[field,robot,segments,obstacles,smartPoints,className,image])
+  const restoreSnapshot=value=>{if(!value)return;const s=JSON.parse(value);historyRef.current.skip=true;setField(s.field);setRobot(s.robot);setSegments(s.segments);setObstacles(s.obstacles);setSmartPoints(s.smartPoints);setClassName(s.className);setImage(s.image);setSelected(-1);setSelectedObstacle(-1);setSelectedSmartPoint(-1)}
+  const undo=()=>{const h=historyRef.current;if(!h.past.length)return;h.future.push(appSnapshot());restoreSnapshot(h.past.pop())}
+  const redo=()=>{const h=historyRef.current;if(!h.future.length)return;h.past.push(appSnapshot());restoreSnapshot(h.future.pop())}
+  useEffect(()=>{try{const raw=localStorage.getItem('billypath.project.autosave.v3');if(raw){const data=migrateProject(JSON.parse(raw));setField(data.field);setRobot(data.startPose?{...data.startPose,heading:data.startPose.heading*180/Math.PI}:null);setSegments(data.segments);setObstacles(data.obstacles);setSmartPoints(data.smartPoints);setImage(data.imageData||null);setClassName(data.name||'BillyAuto');if(data.imageData){const im=new Image();im.onload=()=>imageRef.current=im;im.src=data.imageData}}}catch{}finally{setAutosaveReady(true)}},[])
+  useEffect(()=>{if(!autosaveReady)return;try{localStorage.setItem('billypath.project.autosave.v3',JSON.stringify({format:'billypath-project',schemaVersion:3,name:className,field,startPose:robot?{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180}:null,robot,robotProfile:{lengthMm:430,widthMm:380,profileId:'billydrive-v2.4-robot-1'},segments,obstacles,smartPoints,imageData:image,planner:{corridorMm:0,allowCornerRounding:false}}))}catch{}},[autosaveReady,field,robot,segments,obstacles,smartPoints,image,className])
+  useEffect(()=>{const onKey=e=>{if(!(e.ctrlKey||e.metaKey))return;const tag=e.target?.tagName?.toLowerCase();if(['input','textarea','select'].includes(tag))return;if(e.key.toLowerCase()==='z'){e.preventDefault();e.shiftKey?redo():undo()}else if(e.key.toLowerCase()==='y'){e.preventDefault();redo()}};window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey)},[field,robot,segments,obstacles,smartPoints,className,image])
+  useEffect(()=>{
+    const worker=new Worker(new URL('./core/planner.worker.js',import.meta.url),{type:'module'})
+    plannerWorkerRef.current=worker
+    worker.onmessage=event=>{if(event.data.type==='replay'){if(event.data.revision!==-replayRevisionRef.current)return;if(!event.data.error)setReplayResult(event.data.result);return}if(event.data.revision!==planRevisionRef.current)return;if(event.data.error){setPlanStatus(`Planner error: ${event.data.error}`);return}setPlanResult(event.data.result);setPlanStatus(event.data.result.status||'Rollout complete')}
+    return()=>{worker.terminate();plannerWorkerRef.current=null}
+  },[])
+  useEffect(()=>{
+    const worker=plannerWorkerRef.current,revision=++planRevisionRef.current
+    setReplayResult(null)
+    if(!worker||!robot||!segments.length){setPlanResult(null);setPlanStatus('Add a robot and steps to simulate');return}
+    worker.postMessage({type:'cancel',revision:revision-1});setPlanResult(null);setPlanStatus('Checking bounded speed candidates…')
+    const timer=window.setTimeout(()=>worker.postMessage({type:'plan',revision,project:{segments,startPose:{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180},robot:{lengthMm:430,widthMm:380,positionToleranceMm:12,headingToleranceRad:2*Math.PI/180},field,obstacles,voltage:12}}),180)
+    return()=>{window.clearTimeout(timer);worker.postMessage({type:'cancel',revision})}
+  },[segments,robot?.x,robot?.y,robot?.heading,field,obstacles])
+  const worldToSvg=(p)=>{const k=900*camera.zoom/Math.max(field.width,field.length);return{x:500+((p.y-camera.y)*k),y:500-((p.x-camera.x)*k)}}
+  const svgToWorld=(x,y)=>{const k=900*camera.zoom/Math.max(field.length,field.width);return{x:camera.x+(500-y)/k,y:camera.y+(x-500)/k}}
+  const scale=900*camera.zoom/Math.max(field.length,field.width)
   const updateSegment=(i,patch)=>setSegments(old=>{
     const next=old.map((s,j)=>j===i?{...s,...patch}:s)
     if(next[i]?.type==='turn')next[i].p3={...next[i].p0}
@@ -280,7 +334,7 @@ function App(){
   const movePath=delta=>{const to=selected+delta;if(selected<0||to<0||to>=segments.length)return;setSegments(old=>{const next=[...old],moved=next.splice(selected,1)[0];next.splice(to,0,moved);for(let i=0;i<next.length;i++){const start=i===0?(robot||next[i].p0):next[i-1].p3;next[i]={...next[i],p0:{x:start.x,y:start.y},waypoints:next[i].waypoints?.map(p=>({...p}))};if(next[i].waypoints?.length)next[i].waypoints[0]={...next[i].p0};if(next[i].type==='turn')next[i].p3={...next[i].p0}}return next});setSelected(to);setCurrentTime(0);notify(`Đã chuyển ${seg.name} ${delta<0?'lên trước':'xuống sau'}`)}
   const removeObstacle=index=>{setObstacles(old=>old.filter((_,i)=>i!==index));setSelectedObstacle(-1);notify('Đã xóa vùng cấm')}
   const moveObstacle=delta=>{const to=selectedObstacle+delta;if(selectedObstacle<0||to<0||to>=obstacles.length)return;setObstacles(old=>{const next=[...old],item=next.splice(selectedObstacle,1)[0];next.splice(to,0,item);return next});setSelectedObstacle(to)}
-  const addActionMarker=()=>{if(selected<0)return;setSegments(old=>old.map((s,i)=>i===selected?{...s,actions:[...(s.actions||[]),{id:uid(),name:`onAction${(s.actions||[]).length+1}`}]}:s));notify('Đã thêm action marker sau segment này')}
+  const addActionMarker=()=>{if(selected<0)return;setSegments(old=>old.map((s,i)=>i===selected?{...s,actions:[...(s.actions||[]),{id:uid(),type:'hook',name:`onAction${(s.actions||[]).length+1}`}]}:s));notify('Đã thêm hook action sau segment này')}
   const updateActionMarker=(actionId,name)=>setSegments(old=>old.map((s,i)=>i===selected?{...s,actions:(s.actions||[]).map(a=>a.id===actionId?{...a,name}:a)}:s))
   const removeActionMarker=(actionId)=>setSegments(old=>old.map((s,i)=>i===selected?{...s,actions:(s.actions||[]).filter(a=>a.id!==actionId)}:s))
   const onImage=(e)=>{const f=e.target.files?.[0];if(!f)return;const reader=new FileReader();reader.onload=()=>{const data=String(reader.result);setImage(data);const im=new Image();im.onload=()=>imageRef.current=im;im.src=data};reader.readAsDataURL(f)}
@@ -294,6 +348,7 @@ function App(){
     const q=pt.matrixTransform(svg.getScreenCTM().inverse())
     return svgToWorld(q.x,q.y)
   }
+  const onWheel=e=>{e.preventDefault();const svg=svgRef.current,pt=svg.createSVGPoint();pt.x=e.clientX;pt.y=e.clientY;const q=pt.matrixTransform(svg.getScreenCTM().inverse()),anchor=svgToWorld(q.x,q.y),zoom=clamp(camera.zoom*Math.exp(-e.deltaY*0.001),0.4,4),k=900*zoom/Math.max(field.length,field.width);setCamera({zoom,x:anchor.x-(500-q.y)/k,y:anchor.y-(q.x-500)/k})}
   const onDown=(e)=>{
     if(!svgRef.current)return
     const p=svgPoint(e),target=e.target
@@ -305,10 +360,11 @@ function App(){
     if(target.dataset.resizeLength!==undefined||target.dataset.resizeWidth!==undefined){const index=Number(target.dataset.resizeLength??target.dataset.resizeWidth);setSelectedObstacle(index);setSelected(-1);setSelectedSmartPoint(-1);setDrag({kind:target.dataset.resizeLength!==undefined?'resizeLength':'resizeWidth',index});e.currentTarget.setPointerCapture(e.pointerId);return}
     if(target.dataset.point&&selected>=0){setSelectedPoint(target.dataset.point);setDrag({kind:'point',key:target.dataset.point,index:selected});e.currentTarget.setPointerCapture(e.pointerId);return}
     if(target.dataset.segment!==undefined){setSelected(Number(target.dataset.segment));setSelectedObstacle(-1);setSelectedSmartPoint(-1);return}
-    if(tool==='pan'){setDrag({kind:'pan',x:e.clientX,y:e.clientY});return}
+    if(tool==='pan'){setDrag({kind:'pan',x:e.clientX,y:e.clientY,cameraX:camera.x,cameraY:camera.y});return}
   }
   const onMove=(e)=>{
     if(!drag)return
+    if(drag.kind==='pan'){const k=900*camera.zoom/Math.max(field.length,field.width);setCamera({x:drag.cameraX+(e.clientY-drag.y)/k,y:drag.cameraY-(e.clientX-drag.x)/k,zoom:camera.zoom});return}
     const p=svgPoint(e)
     if(drag.kind==='robot')setRobot(r=>({...r,x:p.x,y:p.y}))
     if(drag.kind==='smartPoint')setSmartPoints(old=>old.map((point,i)=>i===drag.index?{...point,x:p.x,y:p.y}:point))
@@ -324,13 +380,13 @@ function App(){
     let raf,last=performance.now()
     const tick=now=>{
       const dt=(now-last)/1000;last=now
-      simTimeRef.current=Math.min(totalTime,simTimeRef.current+dt)
+      simTimeRef.current=Math.min(totalTime,simTimeRef.current+dt*playbackSpeed)
       setCurrentTime(simTimeRef.current)
       if(simTimeRef.current>=totalTime){setPlaying(false);return}
       raf=requestAnimationFrame(tick)
     }
     raf=requestAnimationFrame(tick);return()=>cancelAnimationFrame(raf)
-  },[playing,totalTime])
+  },[playing,totalTime,playbackSpeed])
   useEffect(()=>{simTimeRef.current=currentTime;if(currentTime>totalTime){simTimeRef.current=totalTime;setCurrentTime(totalTime)}},[totalTime,currentTime])
   useEffect(()=>{
     if(!robot||!segments.length)return
@@ -344,11 +400,15 @@ function App(){
       return next
     })
   },[robot?.x,robot?.y])
-  const code=robot?exportJava(segments,robot,className):''
+  const javaResult=robot?generateJava(segments,{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180},className):{code:'',errors:[],warnings:[]}
+  const code=javaResult.code
   const copyCode=async()=>{await navigator.clipboard.writeText(code);notify('Đã copy Java code')}
+  const downloadStats=()=>{const blob=new Blob([exportLocalStats()],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='billypath-measured-stats.json';a.click();URL.revokeObjectURL(url)}
   const downloadCode=()=>{const blob=new Blob([code],{type:'text/x-java'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`${className||'BillyAuto'}.java`;a.click();URL.revokeObjectURL(url);notify('Đã export Java')}
-  const saveProject=()=>{const data={format:'billypath-project',version:2,field,robot,segments,obstacles,smartPoints,className,imageData:image||null};const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`${className||'BillyPath'}.billypath.json`;a.click();URL.revokeObjectURL(url);notify('Đã lưu project để mở và chỉnh sửa sau')}
-  const openProject=async e=>{const file=e.target.files?.[0];if(!file)return;try{const data=JSON.parse(await file.text());if(data.format!=='billypath-project'||!Array.isArray(data.segments)||!data.field)throw new Error('Sai định dạng BillyPath project');setField(data.field);setRobot(data.robot||null);setSegments(data.segments.map(s=>s.type==="polyline"||s.type==="spline"?{...s,type:"smart",smartCurve:s.type==="spline"}:s));setObstacles(data.obstacles||[]);setSmartPoints(data.smartPoints?.length?data.smartPoints:(data.segments.find(s=>s.type==="polyline"||s.type==="spline")?.waypoints||[]).slice(1).map((p,i)=>({id:uid(),name:`Smart Point ${i+1}`,...p})));setImage(data.imageData||null);if(data.imageData){const im=new Image();im.onload=()=>imageRef.current=im;im.src=data.imageData}else imageRef.current=null;setClassName(data.className||'BillyAuto');setSelected(-1);setSelectedObstacle(-1);setSelectedSmartPoint(-1);setAddZone(false);setAddSmartPoint(false);setCurrentTime(0);setPlaying(false);notify('Đã mở project · có thể tiếp tục chỉnh sửa')}catch(err){notify(`Không mở được file: ${err.message}`)}e.target.value=''}
+  const saveProject=()=>{const startPose=robot?{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180}:null;const data={format:'billypath-project',schemaVersion:3,version:3,name:className,field,startPose,robot,robotProfile:{lengthMm:430,widthMm:380,profileId:'billydrive-v2.4-robot-1'},segments,obstacles,smartPoints,className,imageData:image||null,planner:{corridorMm:0,allowCornerRounding:false},metadata:{savedAt:new Date().toISOString()}};const blob=new Blob([JSON.stringify(data,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`${className||'BillyPath'}.billypath.json`;a.click();URL.revokeObjectURL(url);notify('Đã lưu project để mở và chỉnh sửa sau')}
+  const openProject=async e=>{const file=e.target.files?.[0];if(!file)return;try{const raw=JSON.parse(await file.text()),data=migrateProject(raw);setField(data.field);setRobot(raw.startPose?{...data.startPose,heading:data.startPose.heading*180/Math.PI}:raw.robot||null);setSegments(data.segments);setObstacles(data.obstacles);setSmartPoints(data.smartPoints);setImage(data.imageData||null);if(data.imageData){const im=new Image();im.onload=()=>imageRef.current=im;im.src=data.imageData}else imageRef.current=null;setClassName(raw.className||data.name||'BillyAuto');setSelected(-1);setSelectedObstacle(-1);setSelectedSmartPoint(-1);setAddZone(false);setAddSmartPoint(false);setCurrentTime(0);setPlaying(false);notify('Đã mở project · có thể tiếp tục chỉnh sửa')}catch(err){notify(`Không mở được file: ${err.message}`)}e.target.value=''}
+  const importTelemetry=async e=>{const file=e.target.files?.[0];if(!file)return;try{const log=await parseTelemetryFile(file);setTelemetryLog(log);setReplayResult(null);const hasMotors=log.samples.some(sample=>sample.motorPowers);if(hasMotors){const revision=++replayRevisionRef.current;plannerWorkerRef.current?.postMessage({type:'replay',revision:-revision,log})}const comparison=!hasMotors&&planResult?.samples?.length?compareTrace(log,planResult.samples):null;setTraceComparison(comparison);if(comparison&&robot){const saved=addCompletedRun(log,comparison,{segments,robot:{profileId:'billydrive-v2.4-robot-1'},startPose:{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180}});setStatsRevision(v=>v+1);notify(saved.accepted?`Measured ${log.outcome} log loaded · ${comparison.count} aligned samples`:saved.reason)}else notify(`${log.source} ${log.outcome} log loaded · ${log.samples.length} samples${hasMotors?' · motor replay started':''}`)}catch(err){notify(`Log not imported: ${err.message}`)}e.target.value=''}
+  useEffect(()=>{const reference=replayResult?.samples?.length?replayResult.samples:planResult?.samples;if(telemetryLog&&reference?.length){const comparison=compareTrace(telemetryLog,reference);setTraceComparison(comparison);if(robot&&telemetryLog.source==='measured'&&telemetryLog.outcome==='completed'){const saved=addCompletedRun(telemetryLog,comparison,{segments,robot:{profileId:'billydrive-v2.4-robot-1'},startPose:{x:robot.x,y:robot.y,heading:(robot.heading||0)*Math.PI/180}});if(saved.accepted)setStatsRevision(v=>v+1)} }},[planResult,replayResult])
   const activeSegmentIndex=()=>{let t=currentTime;for(let i=0;i<segments.length;i++){const d=metrics(segments[i]).time;if(t<=d)return i;t-=d}return Math.max(0,segments.length-1)}
   const activeIndex=activeSegmentIndex()
   const addObstacle=()=>{if(!robot){notify('Tạo robot trước');return}setAddSmartPoint(false);setAddZone(true);setTool('select')}
@@ -384,13 +444,13 @@ function App(){
   return <div className="app-shell">
     <header className="topbar">
       <div className="brand"><div className="brand-mark"><Route size={19}/></div><div><div className="brand-name">BILLYPATH <span>STUDIO</span></div><div className="brand-sub">FTC AUTONOMOUS PATH DESIGNER</div></div></div>
-      <div className="top-center"><span className="status-dot"/><span>{robot?'Robot ready':'No robot created'}</span><span className="top-divider"/><span>{field.preset.toUpperCase()} · {Math.round(field.length)} × {Math.round(field.width)} mm</span></div>
-      <div className="top-actions"><input ref={projectFileRef} type="file" accept=".json,.billypath.json,application/json" hidden onChange={openProject}/><button className="btn ghost" onClick={()=>projectFileRef.current?.click()}><FolderOpen size={14}/> Open</button><button className="btn ghost" onClick={saveProject}><Download size={14}/> Save project</button><button className="btn ghost" onClick={()=>{setRobot(null);setSegments([]);setSelected(-1);setObstacles([]);setSmartPoints([]);setSelectedSmartPoint(-1);setAddZone(false);setAddSmartPoint(false);setCurrentTime(0);setPlaying(false);notify('Project đã reset')}}><Plus size={14}/> New</button><button className="btn primary" disabled={!robot||!segments.length} onClick={()=>setExportOpen(true)}><Code2 size={14}/> Export Java</button></div>
+      <div className="top-center"><span className="status-dot"/><span>{robot?'Virtual robot ready':'No virtual robot'}</span><span className="top-divider"/><span>{field.preset.toUpperCase()} · {Math.round(field.length)} × {Math.round(field.width)} mm</span></div>
+      <div className="top-actions"><input ref={projectFileRef} type="file" accept=".json,.billypath.json,application/json" hidden onChange={openProject}/><input ref={telemetryFileRef} type="file" accept=".json,.csv,application/json,text/csv" hidden onChange={importTelemetry}/><button className="btn ghost" onClick={()=>telemetryFileRef.current?.click()}>Import log</button><button className="btn ghost" onClick={()=>projectFileRef.current?.click()}><FolderOpen size={14}/> Open</button><button className="btn ghost" onClick={saveProject}><Download size={14}/> Save project</button><button className="btn ghost" onClick={()=>{setRobot(null);setSegments([]);setSelected(-1);setObstacles([]);setSmartPoints([]);setSelectedSmartPoint(-1);setAddZone(false);setAddSmartPoint(false);setCurrentTime(0);setPlaying(false);notify('Project đã reset')}}><Plus size={14}/> New</button><button className="btn primary" disabled={!robot||!segments.length} onClick={()=>setExportOpen(true)}><Code2 size={14}/> Export Java</button></div>
     </header>
     <div className="workspace">
       <aside className={`left-panel ${leftOpen?'':'collapsed'}`}>
         <div className="panel-heading"><span>PROJECT & FIELD</span><button className="icon-btn panel-collapse" onClick={()=>setLeftOpen(v=>!v)}><ChevronLeft size={15}/></button></div>
-        <div className="project-card"><div className="project-icon"><Bot size={18}/></div><div className="project-info"><b>FTC Autonomous</b><small>BillyDriveLib v2.1 · Pure Pursuit</small></div><span className="live-dot"/></div>
+        <div className="project-card"><div className="project-icon"><Bot size={18}/></div><div className="project-info"><b>FTC Autonomous</b><small>BillyDriveLib v2.4 · Shadow simulation</small></div><span className="live-dot"/></div>
         <div className="section-label">ROBOT · REQUIRED FIRST</div>
         <button className="wide-action" onClick={createRobot}><Bot size={15}/>{robot?'Robot created':'Create robot'}{robot?<span className="checkmark">✓</span>:<Plus size={14}/>}</button>
         {robot&&<div className="field-grid"><label>X <input type="number" value={robot.x.toFixed(0)} onChange={e=>setRobot({...robot,x:Number(e.target.value)})}/><small>mm</small></label><label>Y <input type="number" value={robot.y.toFixed(0)} onChange={e=>setRobot({...robot,y:Number(e.target.value)})}/><small>mm</small></label><label className="full">Heading <input type="number" value={robot.heading} onChange={e=>setRobot({...robot,heading:Number(e.target.value)})}/><small>°</small></label></div>}
@@ -403,20 +463,22 @@ function App(){
         <select className="preset-select movement-select" value={newPathType} onChange={e=>setNewPathType(e.target.value)} disabled={!robot}>{MOVEMENT_TYPES.map(t=><option key={t.value} value={t.value}>{t.label} · {t.description}</option>)}</select>
         <button className="wide-action" disabled={!robot} onClick={addPath}><Plus size={15}/> Add {MOVEMENT_TYPES.find(t=>t.value===newPathType)?.label}</button>
         <div className="tool-list"><button className={tool==='select'?'tool active':'tool'} onClick={()=>setTool('select')}><MousePointer2 size={15}/> Select / drag</button><button className={tool==='pan'?'tool active':'tool'} onClick={()=>setTool('pan')}><Crosshair size={15}/> Pan field</button><button className="tool" disabled={!robot} onClick={addObstacle}><Square size={15}/> Add no-go zone <Plus size={13}/></button><button className="tool" disabled={!robot} onClick={beginAddSmartPoint}><Crosshair size={15}/> Add Smart Point <Plus size={13}/></button><button className="tool" disabled={!smartPoints.length} onClick={optimize}><WandSparkles size={15}/> Auto create path</button></div>
-        <div className="section-label">DISPLAY</div><div className="toggle-row"><span><Grid3X3 size={14}/> Grid</span><button className={`switch ${showGrid?'on':''}`} onClick={()=>setShowGrid(!showGrid)}/></div><div className="toggle-row"><span><Eye size={14}/> Path labels</span><button className={`switch ${showLabels?'on':''}`} onClick={()=>setShowLabels(!showLabels)}/></div>
+        <div className="section-label">DISPLAY</div><div className="toggle-row"><span><Grid3X3 size={14}/> Grid</span><button className={`switch ${showGrid?'on':''}`} onClick={()=>setShowGrid(!showGrid)}/></div><div className="toggle-row"><span><Eye size={14}/> Path labels</span><button className={`switch ${showLabels?'on':''}`} onClick={()=>setShowLabels(!showLabels)}/></div><div className="toggle-row"><span><Square size={14}/> No-go zones</span><button className={`switch ${showZones?'on':''}`} onClick={()=>setShowZones(!showZones)}/></div><div className="toggle-row"><span><Bot size={14}/> Robot footprint</span><button className={`switch ${showRobot?'on':''}`} onClick={()=>setShowRobot(!showRobot)}/></div><div className="toggle-row"><span><Route size={14}/> Virtual trace</span><button className={`switch ${showVirtualTrace?'on':''}`} onClick={()=>setShowVirtualTrace(!showVirtualTrace)}/></div><div className="toggle-row"><span><Eye size={14}/> Imported trace</span><button className={`switch ${showTelemetry?'on':''}`} onClick={()=>setShowTelemetry(!showTelemetry)}/></div>
         <div className="left-footer">BillyPath Studio <span>v0.7</span></div>
       </aside>
       <main className="main-area">
-        <div className="canvas-toolbar"><div className="view-tabs"><button className={view==='2d'?'selected':''} onClick={()=>setView('2d')}><Grid3X3 size={14}/> 2D Field</button><button className={view==='3d'?'selected':''} onClick={()=>setView('3d')}><Box size={14}/> 3D Preview</button></div><div className="canvas-tools"><span className="coord-readout">+X FORWARD <i/> +Y RIGHT</span><button className="icon-btn" onClick={()=>{setCurrentTime(0);setPlaying(false)}} title="Reset simulation"><RotateCcw size={14}/></button></div></div>
+        <div className="canvas-toolbar"><div className="view-tabs"><button className={view==='2d'?'selected':''} onClick={()=>setView('2d')}><Grid3X3 size={14}/> 2D Field</button><button className={view==='3d'?'selected':''} onClick={()=>setView('3d')}><Box size={14}/> 3D Preview</button></div><div className="canvas-tools"><span className="coord-readout">+X FORWARD <i/> +Y RIGHT</span><button className="icon-btn" onClick={()=>setCamera({x:0,y:0,zoom:1})} title="Fit field">Fit</button><button className="icon-btn" onClick={()=>{setCurrentTime(0);setPlaying(false)}} title="Reset simulation"><RotateCcw size={14}/></button></div></div>
         <div className="canvas-wrap">
-          {view==='2d'?<svg ref={svgRef} className="field-svg" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet" onPointerDown={onDown} onPointerMove={onMove} onPointerUp={()=>setDrag(null)} onPointerCancel={()=>setDrag(null)}>
+          {view==='2d'?<svg ref={svgRef} className="field-svg" viewBox="0 0 1000 1000" preserveAspectRatio="xMidYMid meet" onWheel={onWheel} onPointerDown={onDown} onPointerMove={onMove} onPointerUp={()=>setDrag(null)} onPointerCancel={()=>setDrag(null)}>
             <defs><clipPath id="fieldClip"><rect x="0" y="0" width="1000" height="1000"/></clipPath></defs>
             <rect width="1000" height="1000" fill="#202228"/>
             {image&&<image href={image} x="0" y="0" width="1000" height="1000" opacity=".65" preserveAspectRatio="none"/>}
             {field.preset!=='custom'&&<g opacity=".8">{fieldDecoration()}</g>}
             {showGrid&&<g>{fieldTiles}</g>}
             <rect x="4" y="4" width="992" height="992" fill="none" stroke="#8b8e98" strokeWidth="8"/>
-            {obstacles.map((o,i)=>{const p=worldToSvg(o),length=(o.length||o.size||420)*scale,width=(o.width||o.size||420)*scale,active=selectedObstacle===i;return <g key={o.id}><rect data-obstacle={i} x={p.x-width/2} y={p.y-length/2} width={width} height={length} fill="#e34450" fillOpacity={active?'.34':'.24'} stroke={active?'#fff':'#ff5b66'} strokeWidth="3" rx="2"/><circle data-resize-length={i} cx={p.x} cy={p.y-length/2} r="8" fill="#ff727b" stroke="#fff" strokeWidth="2"/><circle data-resize-width={i} cx={p.x+width/2} cy={p.y} r="8" fill="#ff727b" stroke="#fff" strokeWidth="2"/><text x={p.x} y={p.y-length/2-10} textAnchor="middle" fill="#ffb3b8" fontSize="18">{o.name||`Zone ${i+1}`} · {Math.round(o.length||o.size||420)} × {Math.round(o.width||o.size||420)} mm</text></g>})}
+            {showZones&&obstacles.map((o,i)=>{const p=worldToSvg(o),length=(o.length||o.size||420)*scale,width=(o.width||o.size||420)*scale,active=selectedObstacle===i;return <g key={o.id}><rect data-obstacle={i} x={p.x-width/2} y={p.y-length/2} width={width} height={length} fill="#e34450" fillOpacity={active?'.34':'.24'} stroke={active?'#fff':'#ff5b66'} strokeWidth="3" rx="2"/><circle data-resize-length={i} cx={p.x} cy={p.y-length/2} r="8" fill="#ff727b" stroke="#fff" strokeWidth="2"/><circle data-resize-width={i} cx={p.x+width/2} cy={p.y} r="8" fill="#ff727b" stroke="#fff" strokeWidth="2"/><text x={p.x} y={p.y-length/2-10} textAnchor="middle" fill="#ffb3b8" fontSize="18">{o.name||`Zone ${i+1}`} · {Math.round(o.length||o.size||420)} × {Math.round(o.width||o.size||420)} mm</text></g>})}
+            {showVirtualTrace&&(replayResult?.samples?.length||planResult?.samples?.length)>1&&<path d={(replayResult?.samples?.length?replayResult.samples:planResult.samples).filter(sample=>sample.t<=currentTime).map((sample,i)=>{const p=worldToSvg(sample);return `${i?'L':'M'}${p.x},${p.y}`}).join(' ')} fill="none" stroke={replayResult?'#ffc26f':'#ffad5c'} strokeWidth="5" opacity=".92" pointerEvents="none"/>}
+            {showTelemetry&&telemetryLog?.samples?.length>1&&<path d={telemetryLog.samples.map((sample,i)=>{const p=worldToSvg(sample);return `${i?'L':'M'}${p.x},${p.y}`}).join(' ')} fill="none" stroke={telemetryLog.source==='measured'?'#55e6c1':'#b79cff'} strokeWidth="4" strokeDasharray="7 5" opacity=".92" pointerEvents="none"/>}
             {segments.map((s,i)=>{
               const pts=samples(s,70).map(worldToSvg),d=pts.map((p,j)=>`${j?'L':'M'}${p.x},${p.y}`).join(' '),active=i===selected
               const keys=s.type==='bezier'?['p0','p1','p2','p3']:s.type==='arc'?['p0','center','p3']:['linear','pose','turn'].includes(s.type)?['p0','p3']:(s.waypoints||[]).map((_,j)=>`wp-${j}`)
@@ -431,17 +493,17 @@ function App(){
               </g>
             })}
             {smartPoints.map((p,i)=>{const q=worldToSvg(p),active=selectedSmartPoint===i;return <g key={p.id}><circle data-smart-point={i} cx={q.x} cy={q.y} r={active?17:13} fill={active?'#fff':'#55e6c1'} stroke="#102520" strokeWidth="5"/><text x={q.x+17} y={q.y-12} fill="#a9ffe7" fontSize="17" stroke="#17181d" strokeWidth="4" paintOrder="stroke">{p.name||`Smart Point ${i+1}`}</text></g>})}
-            {robot&&<g transform={`translate(${handle(currentPose||robot).x} ${handle(currentPose||robot).y}) rotate(${((currentPose||robot).heading||0)})`}><rect data-robot="true" x="-23" y="-30" width="46" height="60" rx="8" fill="#f2f2f3" stroke="#e33b46" strokeWidth="5"/><path d="M0 -40 L-10 -25 L10 -25 Z" fill="#e33b46"/><circle cx="-14" cy="-20" r="4" fill="#28292e"/><circle cx="14" cy="-20" r="4" fill="#28292e"/><circle cx="-14" cy="20" r="4" fill="#28292e"/><circle cx="14" cy="20" r="4" fill="#28292e"/></g>}
+            {showRobot&&robot&&<g transform={`translate(${handle(currentPose||robot).x} ${handle(currentPose||robot).y}) rotate(${-(currentPose||robot).heading||0})`}><rect data-robot="true" x={-380*scale/2} y={-430*scale/2} width={380*scale} height={430*scale} rx="4" fill="#f2f2f3" fillOpacity=".88" stroke="#e33b46" strokeWidth="4"/><path d={`M0 ${-430*scale/2-12} L-9 ${-430*scale/2+5} L9 ${-430*scale/2+5} Z`} fill="#e33b46"/><circle cx={-380*scale/2+10} cy={-430*scale/2+14} r="5" fill="#28292e"/><circle cx={380*scale/2-10} cy={-430*scale/2+14} r="5" fill="#28292e"/><circle cx={-380*scale/2+10} cy={430*scale/2-14} r="5" fill="#28292e"/><circle cx={380*scale/2-10} cy={430*scale/2-14} r="5" fill="#28292e"/></g>}
             {!robot&&<g><rect x="250" y="410" width="500" height="180" rx="18" fill="#292a31" stroke="#52545e" strokeDasharray="9 8"/><text x="500" y="480" fill="#f0f0f2" fontSize="30" textAnchor="middle">Create a robot first</text><text x="500" y="525" fill="#a1a3ad" fontSize="19" textAnchor="middle">Path tools unlock after placing your robot</text></g>}
             {addZone&&<text x="500" y="48" textAnchor="middle" fill="#ffb4b8" fontSize="20">Click field to place rectangular no-go zone</text>}{addSmartPoint&&<text x="500" y="48" textAnchor="middle" fill="#a9ffe7" fontSize="20">Click field to add Smart Point</text>}
           </svg>:<Scene3D segments={segments} robot={robot?currentPose:null} field={field} obstacles={obstacles}/>}
           <div className="canvas-legend"><span><i className="legend-line"/> Path</span><span><i className="legend-dot"/> Smart point</span><span><i className="legend-zone"/> No-go rectangle</span></div>
         </div>
         <div className="timeline-panel">
-          <div className="timeline-head"><div className="timeline-title"><Clock3 size={15}/><b>SIMULATION TIMELINE</b><span className="muted">{segments.length} commands</span></div><div className="timeline-controls"><button className="icon-btn" onClick={()=>{setPlaying(false);setCurrentTime(0)}}><RotateCcw size={14}/></button><button className="play-btn" disabled={!robot||!segments.length} onClick={play}>{playing?<Pause size={13}/>:<Play size={13} fill="currentColor"/>}{playing?'Pause':'Simulate'}</button><span className="time-total">{fmt(currentTime)} / {fmt(totalTime)}</span></div></div>
+          <div className="timeline-head"><div className="timeline-title"><Clock3 size={15}/><b>SIMULATION TIMELINE</b><span className="muted">{segments.length} commands · {planStatus}</span></div><div className="timeline-controls"><button className="icon-btn" onClick={()=>{setPlaying(false);setCurrentTime(0)}}><RotateCcw size={14}/></button><button className="play-btn" disabled={!robot||!segments.length} onClick={play}>{playing?<Pause size={13}/>:<Play size={13} fill="currentColor"/>}{playing?'Pause':'Simulate'}</button><span className="time-total">{fmt(currentTime)} / {fmt(totalTime)}</span></div></div>
           <input className="timeline-slider" type="range" min="0" max={Math.max(.01,totalTime)} step=".01" value={Math.min(currentTime,totalTime)} onChange={e=>seek(e.target.value)} disabled={!segments.length}/>
           <div className="segment-row">{segments.map((s,i)=><button key={s.id} className={`segment-chip ${selected===i?'active':''} ${activeIndex===i?'playing':''}`} onClick={()=>{setSelected(i);setSelectedObstacle(-1);let t=0;for(let j=0;j<i;j++)t+=metrics(segments[j]).time;seek(t)}}><span className="segment-index">{String(i+1).padStart(2,'0')}</span><span>{s.name}</span><small>{s.type.toUpperCase()} · {fmt(metrics(s).time)}</small></button>)}<button className="add-segment" disabled={!robot} onClick={addPath}><Plus size={15}/> Add path</button></div>
-          <div className="timeline-foot"><span>0.00 s</span><span>{robot?`Robot: X ${currentPose.x.toFixed(0)} · Y ${currentPose.y.toFixed(0)} · θ ${currentPose.heading.toFixed(1)}°`:'Create a robot to begin'}</span><span>{fmt(totalTime)}</span></div>
+          <div className="timeline-foot"><span>0.00 s</span><span>{robot?`Robot: X ${currentPose.x.toFixed(0)} · Y ${currentPose.y.toFixed(0)} · θ ${currentPose.heading.toFixed(1)}°`:'Create a robot to begin'}{planResult&&` · ${planResult.feasible?'candidate feasible':'candidate infeasible'} · source model`}{traceComparison&&` · measured error ${traceComparison.positionMeanMm?.toFixed(1)??'—'} mm`}</span><label>Playback <select value={playbackSpeed} onChange={e=>setPlaybackSpeed(Number(e.target.value))}><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select></label><span>{fmt(totalTime)}</span></div>
         </div>
       </main>
       <aside className={`right-panel ${rightOpen?'':'collapsed'}`}>
@@ -452,10 +514,10 @@ function App(){
         {(seg.type==='polyline'||seg.type==='spline'||seg.type==='smart')&&<button className="wide-outline" onClick={()=>{const w=[...(seg.waypoints||[])],last=w[w.length-1],prev=w[w.length-2]||w[0];w.splice(w.length-1,0,{x:(prev.x+last.x)/2,y:(prev.y+last.y)/2});updateSegment(selected,{waypoints:w})}}><Plus size={13}/> Add waypoint</button>}
         <div className="point-lock-note">{seg.type==='turn'?'Rotation is performed at the current robot position.':'Start point is linked to the robot or previous path endpoint. End point links to the next segment.'}</div></div>
         <div className="inspector-section"><div className="inspector-section-title">{seg.type==='turn'?'ROTATION TARGET':'ROBOT HEADING'}</div>{seg.type!=='turn'&&<select className="preset-select" value={seg.headingMode} onChange={e=>updateSegment(selected,{headingMode:e.target.value})}><option value="constant">Constant heading</option><option value="linear">Linear heading</option><option value="tangent">Tangent to path</option><option value="interpolated">Interpolated start → end</option></select>}{(seg.type==='turn'||seg.headingMode!=='tangent')&&<div className="field-grid"><label>Start °<input type="number" value={seg.headingStart} onChange={e=>updateSegment(selected,{headingStart:Number(e.target.value)})}/></label><label>End °<input type="number" value={seg.headingEnd} onChange={e=>updateSegment(selected,{headingEnd:Number(e.target.value)})}/></label></div>}</div>{seg.type==='turn'&&<div className="inspector-section"><div className="inspector-section-title">ROTATION CONSTRAINTS</div><label className="range-label">Max angular velocity <b>{seg.maxAngularVelocity||180} °/s</b></label><input className="range" type="range" min="30" max="720" step="10" value={seg.maxAngularVelocity||180} onChange={e=>updateSegment(selected,{maxAngularVelocity:Number(e.target.value)})}/><label className="range-label">Max angular acceleration <b>{seg.maxAngularAcceleration||360} °/s²</b></label><input className="range" type="range" min="60" max="1440" step="20" value={seg.maxAngularAcceleration||360} onChange={e=>updateSegment(selected,{maxAngularAcceleration:Number(e.target.value)})}/></div>}{seg.type!=='turn'&&<div className="inspector-section"><div className="inspector-section-title">MOTION CONSTRAINTS</div><label className="range-label">Max velocity <b>{seg.maxVelocity} mm/s</b></label><input className="range" type="range" min="50" max="1000" step="10" value={seg.maxVelocity} onChange={e=>updateSegment(selected,{maxVelocity:Number(e.target.value)})}/><label className="range-label">Max acceleration <b>{seg.maxAcceleration} mm/s²</b></label><input className="range" type="range" min="50" max="2000" step="25" value={seg.maxAcceleration} onChange={e=>updateSegment(selected,{maxAcceleration:Number(e.target.value)})}/></div>}<div className="inspector-section"><div className="inspector-section-title">ACTION MARKERS <span>AFTER THIS SEGMENT</span></div><button className="wide-outline" onClick={addActionMarker}><Plus size={13}/> Add action marker</button>{(seg.actions||[]).map((action,actionIndex)=><div className="action-marker-editor" key={action.id}><div className="action-marker-label">ACTION {actionIndex+1} · RUN AFTER SEGMENT</div><div className="action-marker-row"><input value={action.name} onChange={e=>updateActionMarker(action.id,e.target.value)} placeholder="onAction1"/><button className="icon-btn" title="Remove action" onClick={()=>removeActionMarker(action.id)}><Trash2 size={13}/></button></div><small>Export tạo lời gọi hàm và một method TODO bên ngoài runOpMode().</small></div>)}</div><div className="inspector-section"><div className="inspector-section-title">PATH ANALYSIS</div><div className="metric-grid"><div className="metric"><small>Path length</small><b>{(metrics(seg).length/10).toFixed(1)} <em>cm</em></b></div><div className="metric"><small>Estimated time</small><b>{metrics(seg).time.toFixed(2)} <em>s</em></b></div></div></div><div className="inspector-section"><button className="wide-outline" onClick={addPath}><Plus size={14}/> Continue from route end</button><div className="tool-list"><button className="tool" disabled={selected<=0} onClick={()=>movePath(-1)}>↑ Move path up</button><button className="tool" disabled={selected>=segments.length-1} onClick={()=>movePath(1)}>↓ Move path down</button></div><button className="wide-outline danger" onClick={deletePath}><Trash2 size={14}/> Delete path</button></div></>:<div className="empty-inspector"><Bot size={26}/><b>No path selected</b><span>Create a robot, then add a path. Select a segment to edit its Bezier points.</span></div>}
-        <div className="right-summary"><div className="summary-top"><Route size={14}/> ROUTE SUMMARY</div><div className="summary-stat"><span>Total distance</span><b>{(totalDistance/10).toFixed(1)} cm</b></div><div className="summary-stat"><span>Estimated runtime</span><b className="red-text">{fmt(totalTime)}</b></div><div className="summary-stat"><span>Obstacles</span><b>{obstacles.length}</b></div></div>
+        <div className="right-summary"><div className="summary-top"><Route size={14}/> ROUTE SUMMARY</div><div className="summary-stat"><span>Total distance</span><b>{(totalDistance/10).toFixed(1)} cm</b></div><div className="summary-stat"><span>Estimated runtime</span><b className="red-text">{fmt(totalTime)}</b></div><div className="summary-stat"><span>Obstacles</span><b>{obstacles.length}</b></div><div className="summary-stat"><span>Completed measured sessions</span><b>{readLocalStats().runs.reduce((n,run)=>n+(run.completed||0),0)+statsRevision*0}</b></div><button className="wide-outline" onClick={downloadStats}>Export measured stats JSON</button></div>
       </aside>
     </div>
-    {exportOpen&&<div className="modal-backdrop" onClick={()=>setExportOpen(false)}><div className="export-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="section-kicker">CODE GENERATOR</span><h2>Export Java</h2><p>Generated for BillyDriveLib v2.1 · {segments.length} motion commands</p></div><button className="icon-btn" onClick={()=>setExportOpen(false)}>×</button></div><label className="export-name">OpMode class name<input value={className} onChange={e=>setClassName(e.target.value)}/></label><div className="code-window"><div className="code-title"><Code2 size={14}/>{className||'BillyAuto'}.java <span>JAVA</span></div><pre>{code}</pre></div><div className="export-warning">Generated with BillyDriveLib v2.1 PathBuilder and ConfigValues. Per-path velocity and acceleration use the most conservative limits across this route. Review export notes for unsupported heading or turn settings.</div><div className="modal-actions"><button className="btn ghost" onClick={copyCode}><Copy size={14}/> Copy code</button><button className="btn primary" onClick={downloadCode}><Download size={14}/> Download .java</button></div></div></div>}
+    {exportOpen&&<div className="modal-backdrop" onClick={()=>setExportOpen(false)}><div className="export-modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="section-kicker">CODE GENERATOR</span><h2>Export Java</h2><p>Generated for BillyDriveLib v2.4 · {segments.length} steps</p></div><button className="icon-btn" onClick={()=>setExportOpen(false)}>×</button></div><label className="export-name">OpMode class name<input value={className} onChange={e=>setClassName(e.target.value)}/></label>{javaResult.errors.length>0&&<div className="export-warning">Export blocked: {javaResult.errors.join(' · ')}</div>}{javaResult.warnings.map((warning,i)=><div className="export-warning" key={i}>{warning}</div>)}<div className="code-window"><div className="code-title"><Code2 size={14}/>{className||'BillyAuto'}.java <span>JAVA</span></div><pre>{code}</pre></div><div className="export-warning">Generated against the actual BillyDriveLib PathBuilder methods. The robot must physically start at the selected pose before resetPose(); web Active simulation does not apply a route to hardware.</div><div className="modal-actions"><button className="btn ghost" disabled={javaResult.errors.length>0} onClick={copyCode}><Copy size={14}/> Copy code</button><button className="btn primary" disabled={javaResult.errors.length>0} onClick={downloadCode}><Download size={14}/> Download .java</button></div></div></div>}
     {toast&&<div className="toast">{toast}</div>}
   </div>
 }
